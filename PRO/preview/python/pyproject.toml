@@ -1,0 +1,22 @@
+[project]
+name = "hw7-preview"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "certifi==2026.11.20",
+  "fastapi==0.168.0",
+  "uvicorn==0.56.0",
+  "psycopg[binary]==3.3.10",
+  "vercel-blob==0.6.4",
+  "vercel-queue==0.11.4",
+]
+
+[tool.uv]
+package = false
+
+[tool.vercel]
+entrypoint = "index:app"
+
+[[tool.vercel.subscribers]]
+entrypoint = "worker"
+topics = ["hw7-02b3-preview"]

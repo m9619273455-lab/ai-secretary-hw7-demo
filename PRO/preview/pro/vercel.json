@@ -1,0 +1,30 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "git": { "deploymentEnabled": false },
+  "regions": ["iad1"],
+  "services": {
+    "web": {
+      "root": "web/",
+      "framework": "vite",
+      "buildCommand": "npm run build -- --mode hw7-cloud",
+      "rewrites": [
+        { "source": "/", "destination": "/index.html" },
+        { "source": "/:page(login|register|profile)", "destination": "/index.html" },
+        { "source": "/meetings/:path*", "destination": "/index.html" }
+      ]
+    },
+    "blob_api": { "root": "node/", "framework": "express", "entrypoint": "index.js" },
+    "python_api": {
+      "root": "python/",
+      "framework": "fastapi",
+      "entrypoint": "pyproject.toml",
+      "buildCommand": "python3 prepare_runtime.py",
+      "functions": { "**/*.py": { "maxDuration": 300, "includeFiles": "vendor/**" } }
+    }
+  },
+  "rewrites": [
+    { "source": "/api/cloud/blob/:path*", "destination": { "service": "blob_api" } },
+    { "source": "/api/:path*", "destination": { "service": "python_api" } },
+    { "source": "/(.*)", "destination": { "service": "web" } }
+  ]
+}

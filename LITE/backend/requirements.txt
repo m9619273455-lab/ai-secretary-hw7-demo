@@ -1,0 +1,13 @@
+fastapi>=0.115
+uvicorn[standard]>=0.34
+sqlalchemy>=2.0
+pydantic>=2.10
+email-validator>=2.2
+python-multipart>=0.0.20
+python-dotenv>=1.0
+python-docx>=1.1
+pypdf>=5.0
+reportlab>=4.0
+openai>=2.0
+pytest>=8.0
+httpx2>=2.13,<3
