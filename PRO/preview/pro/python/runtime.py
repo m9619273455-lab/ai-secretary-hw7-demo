@@ -15,6 +15,7 @@ from vercel.queue.sync import send
 from app.ai import Detection, StructuredResult
 from app.cloud import CloudRuntime
 from app.config import get_settings
+from packed_media import tool_launchers
 from preview_profile import DATABASE, DEMO, LIVE, PREFIX, TOPIC
 
 VENDOR = Path(__file__).resolve().parent / "vendor"
@@ -42,6 +43,7 @@ def settings():
     except (ValueError, TypeError, ArgumentError):
         raise RuntimeError("Preview database configuration is invalid") from None
     defaults = get_settings()
+    media_tools = tool_launchers(VENDOR) if DEMO else VENDOR
     return replace(
         defaults, database_url=dsn, storage_dir=Path(gettempdir()) / PREFIX,
         max_video_duration_seconds=90 if LIVE else defaults.max_video_duration_seconds,
@@ -51,7 +53,7 @@ def settings():
         max_text_chars=9000 if DEMO else defaults.max_text_chars,
         public_demo=DEMO,
         session_cookie_secure=True, openai_api_key=None,
-        ffprobe_command=str(VENDOR / "ffprobe"), ffmpeg_command=str(VENDOR / "ffmpeg"),
+        ffprobe_command=str(media_tools / "ffprobe"), ffmpeg_command=str(media_tools / "ffmpeg"),
     )
 
 

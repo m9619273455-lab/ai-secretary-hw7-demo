@@ -4,7 +4,9 @@ import zipfile
 from pathlib import Path
 from urllib.request import urlopen
 
+from packed_media import fetch_pinned_archive
 from prepare_ffmpeg import prepare
+from preview_profile import DEMO
 
 
 FONT_URL = "https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.zip"
@@ -22,6 +24,10 @@ def install_fonts(target: Path, data: bytes) -> None:
 
 
 if __name__ == "__main__":
-    prepare()
+    vendor = Path(__file__).resolve().parent / "vendor"
+    if DEMO:
+        fetch_pinned_archive(vendor)
+    else:
+        prepare()
     with urlopen(FONT_URL, timeout=45) as response:
-        install_fonts(Path(__file__).resolve().parent / "vendor" / "fonts", response.read(FONT_SIZE + 1))
+        install_fonts(vendor / "fonts", response.read(FONT_SIZE + 1))
