@@ -84,6 +84,7 @@ test('the token endpoint is disabled outside explicitly enabled Preview', async 
 
 test('a public upload token is bound to the production origin and issued only once', async () => {
   const host = 'classroom-demo.vercel.app'
+  const expiresAt = new Date(Date.now() + 240_000).toISOString()
   let issued = false
   const app = createBlobApp({
     publicDemo: true,
@@ -92,7 +93,7 @@ test('a public upload token is bound to the production origin and issued only on
       assert.match(query.join(''), /ON CONFLICT \(job_id\) DO NOTHING/)
       if (issued || values[2] !== ownerHash) return []
       issued = true
-      return [{expected_size: 100_000_000, media_type: 'video/webm'}]
+      return [{expected_size: 100_000_000, media_type: 'video/webm', expires_at: expiresAt}]
     },
     handle: async ({onBeforeGenerateToken}) => onBeforeGenerateToken(pathname, JSON.stringify({id})),
   })
@@ -107,6 +108,7 @@ test('a public upload token is bound to the production origin and issued only on
     const token = await responses.find(response => response.ok).json()
     assert.equal(token.maximumSizeInBytes, 100_000_000)
     assert.equal(token.callbackUrl, 'https://' + host + '/api/cloud/blob/upload')
+    assert.equal(token.validUntil, Date.parse(expiresAt) - 60_000)
   })
 })
 
@@ -116,7 +118,7 @@ test('the offline upload accepts only the explicitly enabled preview and owns it
     publicDemo: true,
     checkPreview: true,
     env: { ...env, HW7_DEMO_CHECK_ENABLED: '1', VERCEL_PROJECT_PRODUCTION_URL: 'public-demo.vercel.app' },
-    sqlFactory: () => async () => [{ expected_size: 1024, media_type: 'video/webm' }],
+    sqlFactory: () => async () => [{ expected_size: 1024, media_type: 'video/webm', expires_at: new Date(Date.now() + 720_000) }],
     handle: async ({ onBeforeGenerateToken }) => onBeforeGenerateToken(pathname, JSON.stringify({ id })),
   }
   await withServer(createBlobApp(config), async post => {
@@ -128,5 +130,37 @@ test('the offline upload accepts only the explicitly enabled preview and owns it
   })
   await withServer(createBlobApp({ ...config, env: { ...config.env, VERCEL_ENV: 'production' } }), async post => {
     assert.equal((await post('blob.generate-client-token', session, origin)).status, 404)
+  })
+})
+
+test('signed late callbacks discard a retired private input without publishing', async () => {
+  const input = pathname
+  let expired = false
+  let fail = true
+  let discarded = 0
+  const app = createBlobApp({
+    publicDemo: true,
+    env: { VERCEL_ENV: 'production', HW7_PUBLIC_DEMO_ENABLED: '1' },
+    handle: async ({onUploadCompleted}) => {
+      const validUntil = Date.now() + (expired ? -61_000 : 60_000)
+      await onUploadCompleted({blob: {pathname: input, contentType: 'video/webm'}, tokenPayload: JSON.stringify({id, validUntil})})
+      return {handled: true}
+    },
+    sqlFactory: () => async (query, ...values) => values[3] === true && query.join('').includes("job.state IN ('failed', 'done')") ? [{id}] : [],
+    discard: async (path) => {
+      assert.equal(path, input)
+      discarded++
+      if (fail) throw new Error('Temporary Blob failure')
+    },
+    send: async () => assert.fail('cancelled or expired upload must not publish'),
+  })
+  await withServer(app, async post => {
+    assert.equal((await post('blob.upload-completed')).status, 200)
+    assert.equal(discarded, 0)
+    expired = true
+    assert.equal((await post('blob.upload-completed')).status, 503)
+    fail = false
+    assert.equal((await post('blob.upload-completed')).status, 200)
+    assert.equal(discarded, 2)
   })
 })

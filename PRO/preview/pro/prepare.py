@@ -78,7 +78,8 @@ def assemble(target: Path, *, live: bool = False, demo: bool = False, demo_check
                 "object-src 'none'; base-uri 'self'; form-action 'self'; "
                 "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
                 "font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' blob:; "
-                "connect-src 'self' https://blob.vercel-storage.com https://*.blob.vercel-storage.com"
+                "connect-src 'self' https://vercel.com/api/blob/ "
+                "https://blob.vercel-storage.com https://*.blob.vercel-storage.com"
             )},
         ]}]
         config.write_text(json.dumps(build, indent=2) + "\n", encoding="utf-8")

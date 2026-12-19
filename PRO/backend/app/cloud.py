@@ -15,14 +15,14 @@ from uuid import UUID, uuid4
 from fastapi import Depends, FastAPI, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import Field
-from sqlalchemy import func, or_, select, text, update
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.orm import Session
 from starlette.background import BackgroundTask
 
 from .audio import audio_content_type, save_audio
 from .demo_ai import validate_context, validate_summary
 from .demo_budget import (
-    CONTROL_ERROR, DETECT, SUMMARY, TRANSCRIBE, VIDEO_PLAN, DemoDenied, active_operation, plan_total,
+    CONTROL_ERROR, DETECT, SUMMARY, TRANSCRIBE, VIDEO_PLAN, DemoDenied, DemoUploadGrant, active_operation, plan_total,
 )
 from .files import content_type_for, save_and_extract
 from .models import CloudJob, Meeting, VideoFingerprint, as_utc, utcnow
@@ -34,6 +34,8 @@ from .yandex_disk import download_public_video, public_key
 TOPIC = "hw7-07-preview"
 CLOUD_PREFIX = "hw7-07"
 TERMINAL = {"done", "failed"}
+UPLOAD_CANCELLED = 499
+UPLOAD_EXPIRED = "Срок загрузки истёк. Выберите файл и загрузите его снова."
 LEGACY_FILE_ROUTES = {
     "/api/meetings/upload", "/api/meetings/upload-audio", "/api/meetings/upload-video", "/api/meetings/import-video",
 }
@@ -105,6 +107,32 @@ class CloudRuntime:
             self.add_ingress(app, db, job, data.size)
             return {"id": job.id, "pathname": job.pathname, "media_type": media_type}
 
+        if demo:
+            @app.post("/api/cloud/uploads/{job_id}/cancel")
+            def cancel(job_id: UUID, user=Depends(current_user), db=Depends(get_db)):
+                now = utcnow()
+                job = db.scalar(update(CloudJob).where(
+                    CloudJob.id == str(job_id), CloudJob.owner_id == user.id,
+                    CloudJob.state == "awaiting_upload", CloudJob.accepted_at.is_(None),
+                    CloudJob.meeting_id.is_(None), CloudJob.pathname.is_not(None),
+                ).values(state="failed", error_status=UPLOAD_CANCELLED,
+                         error_message="Загрузка отменена. Файл можно отправить снова.").returning(CloudJob))
+                if job is None:
+                    job = db.get(CloudJob, str(job_id))
+                    if job is None or job.owner_id != user.id:
+                        raise HTTPException(404, "Задание не найдено")
+                    if job.state == "failed" and job.error_status in (410, UPLOAD_CANCELLED):
+                        return self.job_status(job)
+                    raise HTTPException(409, "Файл уже принят. Проверьте статус в «Моих встречах».")
+                if as_utc(job.expires_at) <= now:
+                    job.error_status, job.error_message = 410, UPLOAD_EXPIRED
+                # The token issuer locks the same job until the grant is committed.
+                # Keep issued grants in the global storage count until expiry and cleanup.
+                if db.get(DemoUploadGrant, job.id) is None and as_utc(job.expires_at) > now:
+                    job.cleaned_at = now
+                db.commit()
+                return self.job_status(job)
+
         @app.post("/api/cloud/import-video", status_code=202)
         def submit(data: VideoImportRequest, user=Depends(current_user), db=Depends(get_db)):
             if demo:
@@ -128,11 +156,18 @@ class CloudRuntime:
 
         @app.get("/api/cloud/jobs")
         def pending(user=Depends(current_user), db=Depends(get_db)):
-            query = select(CloudJob).where(CloudJob.owner_id == user.id, CloudJob.meeting_id.is_(None),
-                                           CloudJob.state != "awaiting_upload").order_by(CloudJob.created_at.desc()).limit(30)
+            query = select(CloudJob).where(CloudJob.owner_id == user.id, CloudJob.meeting_id.is_(None))
+            if not demo:
+                query = query.where(CloudJob.state != "awaiting_upload")
+            query = query.order_by(CloudJob.created_at.desc()).limit(30)
             jobs = list(db.scalars(query))
             for job in jobs:
-                if as_utc(job.expires_at) <= utcnow() and job.state == "queued" and not job.accepted_at:
+                if demo and job.state in {"awaiting_upload", "queued"} and as_utc(job.expires_at) <= utcnow() and not job.accepted_at:
+                    self.expire_job(demo, job.id)
+                    db.refresh(job)
+                    if job.state == "awaiting_upload":
+                        continue
+                elif as_utc(job.expires_at) <= utcnow() and job.state == "queued" and not job.accepted_at:
                     job.state, job.error_status = "failed", 410
                     job.error_message = "Срок задания истёк. Добавьте материал снова"
                     db.commit()
@@ -147,8 +182,10 @@ class CloudRuntime:
             return
         stages = VIDEO_PLAN if job.operation == "video" else (TRANSCRIBE,) if job.operation == "audio" else None
         now = utcnow()
-        old_ids = list(db.scalars(select(CloudJob.id).where(
-            CloudJob.pathname.is_not(None), CloudJob.cleaned_at.is_(None), CloudJob.expires_at <= now,
+        old_ids = list(db.scalars(select(CloudJob.id).outerjoin(DemoUploadGrant, DemoUploadGrant.job_id == CloudJob.id).where(
+            CloudJob.pathname.is_not(None), CloudJob.cleaned_at.is_(None),
+            or_(CloudJob.expires_at <= now, and_(CloudJob.state.in_(TERMINAL),
+                or_(DemoUploadGrant.expires_at.is_(None), DemoUploadGrant.expires_at <= now))),
         ).limit(2)))
         for old_id in old_ids:
             self.expire_job(demo, old_id)
@@ -163,9 +200,15 @@ class CloudRuntime:
                     CloudJob.state.in_(("queued", "running")) & (CloudJob.expires_at > now)),
             )
             count = admission.scalar(select(func.count()).select_from(CloudJob).where(*occupied))
-            owner_busy = admission.scalar(select(CloudJob.id).where(*occupied, CloudJob.owner_id == job.owner_id).limit(1))
-            if count >= 2 or owner_busy:
+            owner_busy = admission.scalar(select(CloudJob.id).where(
+                *occupied, CloudJob.owner_id == job.owner_id,
+                CloudJob.state != "done",
+                or_(CloudJob.error_status.is_(None), CloudJob.error_status != UPLOAD_CANCELLED),
+            ).limit(1))
+            if owner_busy:
                 raise DemoDenied("Дождитесь окончания текущей загрузки. Затем добавьте файл ещё раз", 429)
+            if count >= 2:
+                raise DemoDenied("Места для загрузки заняты. Дождитесь завершения или очистки предыдущих загрузок.", 429)
             demo.record_traffic(admission, f"upload:{job.owner_id}", 1, 8, 86400)
             demo.record_traffic(admission, "input-bytes", maximum_bytes, 1_500_000_000, 30 * 86400)
             admission.add(job)
@@ -206,7 +249,7 @@ class CloudRuntime:
                 "meeting_id": job.meeting_id, "error": job.error_message, "error_status": job.error_status,
                 "filename": job.payload.get("filename"), "title": job.payload.get("title"),
                 "origin": "yandex_disk" if job.payload.get("url") else "local_file",
-                "created_at": as_utc(job.created_at)}
+                "created_at": as_utc(job.created_at), "expires_at": as_utc(job.expires_at)}
 
     def source(self, name: str, filename: str, media_type: str, inline: bool):
         material = self.media.local_file(name)
@@ -243,6 +286,8 @@ class CloudRuntime:
                 return False
             job = db.get(CloudJob, job_id)
             if not job or job.state == "awaiting_upload":
+                return True
+            if demo and job.error_status == UPLOAD_CANCELLED:
                 return True
             if job.state not in TERMINAL:
                 try:
@@ -302,6 +347,11 @@ class CloudRuntime:
     def clean_source(self, db, job, *, demo=False):
         if job.cleaned_at is not None:
             return
+        if demo and job.pathname:
+            grant = db.get(DemoUploadGrant, job.id)
+            if grant and as_utc(grant.expires_at) > utcnow():
+                # Deleting the input while a token is live would make the pathname writable again.
+                return
         if demo and job.state == "failed" and job.meeting_id is None:
             suffix = (".wav" if job.operation in {"video", "audio"} else Path(job.pathname or "").suffix)
             if suffix:
@@ -316,12 +366,13 @@ class CloudRuntime:
         with demo.sessions() as db, self.delivery_lock(db, job_id) as locked:
             if not locked:
                 return
-            job = db.get(CloudJob, job_id)
-            if job is None or as_utc(job.expires_at) > utcnow():
+            job = db.get(CloudJob, job_id, with_for_update=True)
+            if job is None or job.state not in TERMINAL and as_utc(job.expires_at) > utcnow():
                 return
             if job.state not in TERMINAL:
+                awaiting_file = job.state == "awaiting_upload"
                 job.state, job.error_status = "failed", 410
-                job.error_message = "Срок обработки истёк. Добавьте материал снова"
+                job.error_message = UPLOAD_EXPIRED if awaiting_file else "Срок обработки истёк. Добавьте материал снова"
                 self.fail_demo_meeting(db, job)
                 db.commit()
             self.clean_source(db, job, demo=True)

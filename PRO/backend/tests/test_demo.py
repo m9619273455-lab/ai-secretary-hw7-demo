@@ -18,7 +18,7 @@ from sqlalchemy.engine import URL
 from app.cloud import CloudRuntime
 from app.demo_budget import (
     DETECT, SUMMARY, TRANSCRIBE, VIDEO_PLAN, DemoBudget, DemoDenied, DemoQuota,
-    active_operation, plan_total,
+    DemoUploadGrant, active_operation, plan_total,
 )
 from app.main import create_app
 from app.models import CloudJob, utcnow
@@ -115,6 +115,77 @@ def local_upload(demo, client, name, kind, data, **extras):
         db.get(CloudJob, job["id"]).state = "queued"
     run(app.state.cloud, app, job["id"])
     return client.get(f'/api/cloud/jobs/{job["id"]}').json()
+
+
+def test_aborted_upload_visible_and_retry_preserves_global_limit(demo):
+    app, ai, media, messages = demo
+    with TestClient(app) as owner, TestClient(app) as other:
+        assert register(owner).status_code == 201
+        assert register(other, email="other@example.com").status_code == 201
+        payload = {"name": "recording.mp4", "kind": "video", "size": 1000}
+        first = owner.post("/api/cloud/uploads", json=payload).json()
+        grant = first["id"]
+        route = f"/api/cloud/uploads/{grant}/cancel"
+        assert owner.get("/api/cloud/jobs").json()[0]["state"] == "awaiting_upload"
+        assert other.get("/api/cloud/jobs").json() == []
+        assert other.post(route).status_code == 404
+        with app.state.session_factory.begin() as db:
+            row = db.get(CloudJob, grant)
+            db.add(DemoUploadGrant(job_id=grant, expires_at=row.expires_at))
+        assert owner.post(route).json()["error_status"] == 499
+        assert owner.post(route).json()["error_status"] == 499
+        assert app.state.cloud.consume(app, grant)
+        media.write(first["pathname"], b"late blob")
+        retry = owner.post("/api/cloud/uploads", json=payload)
+        assert retry.status_code == 201
+        assert other.post("/api/cloud/uploads", json=payload).status_code == 429
+        second = retry.json()["id"]
+        with app.state.session_factory.begin() as db:
+            db.get(DemoUploadGrant, grant).expires_at = utcnow() - timedelta(seconds=1)
+            db.get(CloudJob, second).state = "queued"
+        assert owner.post(f"/api/cloud/uploads/{second}/cancel").status_code == 409
+        assert other.post("/api/cloud/uploads", json=payload).status_code == 201
+        with app.state.session_factory() as db:
+            assert db.get(CloudJob, grant).cleaned_at is not None
+        assert not (media.root / first["pathname"]).exists()
+        assert not ai.calls and not messages
+        assert owner.get("/api/demo").json()["remaining"] == 10
+
+
+def test_expiry_visible_and_cancelling_before_token_frees_slot(demo):
+    app, ai, _, messages = demo
+    with TestClient(app) as client:
+        assert register(client).status_code == 201
+        payload = {"name": "recording.webm", "kind": "video", "size": 1000}
+        job_id = client.post("/api/cloud/uploads", json=payload).json()["id"]
+        assert client.post(f"/api/cloud/uploads/{job_id}/cancel").json()["error_status"] == 499
+        pending = client.post("/api/cloud/uploads", json=payload)
+        assert pending.status_code == 201
+        pending_id = pending.json()["id"]
+        with app.state.session_factory.begin() as db:
+            db.get(CloudJob, pending_id).expires_at = utcnow() - timedelta(seconds=1)
+        result = client.get("/api/cloud/jobs")
+        expired = next(job for job in result.json() if job["id"] == pending_id)
+        assert expired["state"] == "failed" and expired["error_status"] == 410
+        assert not ai.calls and not messages
+
+
+def test_completed_input_is_retained_until_token_deadline(demo):
+    app, _, media, _ = demo
+    with TestClient(app) as client:
+        assert register(client).status_code == 201
+        post = client.post("/api/cloud/uploads", json={"name": "sample.webm", "kind": "video", "size": 1000}).json()
+        media.write(post["pathname"], b"token-bound blob")
+        with app.state.session_factory.begin() as db:
+            job = db.get(CloudJob, post["id"])
+            job.state = "done"
+            db.add(DemoUploadGrant(job_id=job.id, expires_at=job.expires_at))
+        assert app.state.cloud.consume(app, post["id"])
+        assert (media.root / post["pathname"]).exists()
+        with app.state.session_factory.begin() as db:
+            db.get(DemoUploadGrant, post["id"]).expires_at = utcnow() - timedelta(seconds=1)
+        assert client.post("/api/cloud/uploads", json={"name": "next.webm", "kind": "video", "size": 1000}).status_code == 201
+        assert not (media.root / post["pathname"]).exists()
 
 
 def test_parallel_global_limits_and_restart(demo):

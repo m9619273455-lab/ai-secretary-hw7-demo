@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { neon } from '@neondatabase/serverless'
+import { del } from '@vercel/blob'
 import { handleUpload } from '@vercel/blob/client'
 import { QueueClient } from '@vercel/queue'
 import express from 'express'
@@ -30,6 +31,7 @@ function parseId(payload) {
 
 export function createBlobApp({ sqlFactory = database, handle = handleUpload, env = process.env,
                                publicDemo = demo, checkPreview = demoCheck,
+                               discard = (pathname) => del(pathname),
                                send = (id) => new QueueClient({ region: 'iad1' }).send(topic, { id }, {
                                  idempotencyKey: prefix + '-' + id, retentionSeconds: 3600,
                                }) } = {}) {
@@ -75,11 +77,15 @@ export function createBlobApp({ sqlFactory = database, handle = handleUpload, en
               WHERE job.id = ${id} AND job.pathname = ${pathname} AND job.state = 'awaiting_upload'
                 AND job.expires_at > now() + interval '5 minutes'
                 AND sessions.token_hash = ${tokenHash} AND sessions.is_active AND sessions.expires_at > now()
+              FOR UPDATE OF job
             ), grant_row AS (
               INSERT INTO hw7_demo_upload_grants (job_id, expires_at)
-              SELECT id, expires_at FROM candidate ON CONFLICT (job_id) DO NOTHING RETURNING job_id
+              SELECT id, least(expires_at, now() + interval '6 minutes') FROM candidate
+              ON CONFLICT (job_id) DO NOTHING RETURNING job_id
             )
-            SELECT candidate.expected_size, candidate.media_type FROM candidate JOIN grant_row ON candidate.id = grant_row.job_id
+            SELECT candidate.expected_size, candidate.media_type,
+              least(candidate.expires_at, now() + interval '6 minutes') AS expires_at
+            FROM candidate JOIN grant_row ON candidate.id = grant_row.job_id
           ` : await sql`
             SELECT job.expected_size, job.media_type FROM hw7_pro_jobs job
             JOIN users ON users.id = job.owner_id AND users.is_active
@@ -90,10 +96,13 @@ export function createBlobApp({ sqlFactory = database, handle = handleUpload, en
           `
           if (!job) throw new Error('upload_not_allowed')
           if (!/^[a-z0-9-]+\.vercel\.app$/.test(deployment)) throw new Error('preview_url_unconfigured')
+          const now = Date.now()
+          const validUntil = publicDemo ? Math.min(now + 300_000, Date.parse(job.expires_at) - 60_000) : now + 300_000
+          if (!Number.isFinite(validUntil) || validUntil <= now) throw new Error('upload_not_allowed')
           return {
             allowedContentTypes: [job.media_type], maximumSizeInBytes: job.expected_size,
-            validUntil: Date.now() + 300_000, addRandomSuffix: false, allowOverwrite: false,
-            callbackUrl: 'https://' + deployment + '/api/cloud/blob/upload', tokenPayload: JSON.stringify({ id }),
+            validUntil, addRandomSuffix: false, allowOverwrite: false,
+            callbackUrl: 'https://' + deployment + '/api/cloud/blob/upload', tokenPayload: JSON.stringify({ id, validUntil }),
           }
         },
         onUploadCompleted: async ({blob, tokenPayload}) => {
@@ -119,6 +128,18 @@ export function createBlobApp({ sqlFactory = database, handle = handleUpload, en
                   AND state = 'queued' AND accepted_at IS NULL AND expires_at > now()
               `
               if (pending) throw new Error('queue_claim_pending')
+              const {validUntil} = JSON.parse(tokenPayload)
+              // Only use the deadline carried by the authenticated callback. Older tokens used only the job id.
+              const tokenExpired = Number.isSafeInteger(validUntil) && Date.now() >= validUntil + 60_000
+              const [abandoned] = await sql`
+                SELECT job.id FROM hw7_pro_jobs job
+                WHERE job.id = ${id} AND job.pathname = ${blob.pathname} AND job.media_type = ${blob.contentType}
+                  AND (job.state IN ('failed', 'done') OR
+                       (job.state = 'awaiting_upload' AND job.expires_at <= now()))
+                  AND (${tokenExpired} OR job.expires_at <= now())
+              `
+              // The verified callback can outlive the scheduled cleanup.
+              if (abandoned && blob.pathname.startsWith(prefix + '/in/' + id + '.')) await discard(blob.pathname)
               return
             }
             try {

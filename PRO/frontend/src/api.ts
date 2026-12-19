@@ -25,7 +25,7 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   return data as T
 }
 
-export type VideoUploadState = { phase: 'uploading'; percent: number | null } | { phase: 'submitting' | 'processing' | 'importing' | 'queued' }
+export type VideoUploadState = { phase: 'uploading'; percent: number | null } | { phase: 'submitting' | 'enqueuing' | 'processing' | 'importing' | 'queued' }
 export type VideoProcessingMode = 'disabled' | 'offline' | 'live'
 export const publicDemo = import.meta.env.MODE === 'hw7-demo'
 export const cloudPreview = publicDemo || import.meta.env.MODE === 'hw7-cloud'
@@ -42,6 +42,11 @@ export type CloudJob = {
   title: string | null
   origin: 'local_file' | 'yandex_disk'
   created_at: string
+  expires_at: string
+}
+
+function cancelCloudUpload(id: string) {
+  return request<CloudJob>(`/api/cloud/uploads/${id}/cancel`, { method: 'POST', signal: AbortSignal.timeout(10_000) })
 }
 
 async function waitForCloudJob(id: string, signal?: AbortSignal, onState?: (state: VideoUploadState) => void) {
@@ -52,6 +57,7 @@ async function waitForCloudJob(id: string, signal?: AbortSignal, onState?: (stat
     if (job.meeting_id) return request<MeetingDetail>(`/api/meetings/${job.meeting_id}`, { signal })
     if (job.state === 'running') onState?.({ phase: job.origin === 'yandex_disk' ? 'importing' : 'processing' })
     else if (job.accepted) onState?.({ phase: 'queued' })
+    else onState?.({ phase: 'enqueuing' })
     await new Promise(resolve => setTimeout(resolve, 1600))
   }
   throw new ApiError('Обработка ещё выполняется. Проверьте раздел «Мои встречи»', 408)
@@ -61,19 +67,41 @@ async function cloudUpload(kind: 'video' | 'audio' | 'document', data: FormData,
                            onState?: (state: VideoUploadState) => void, signal?: AbortSignal) {
   const file = data.get('file')
   if (!(file instanceof File)) throw new ApiError('Выберите файл', 422)
+  onState?.({ phase: 'uploading', percent: null })
   const { id, pathname, media_type } = await request<{ id: string; pathname: string; media_type: string }>('/api/cloud/uploads', {
-    method: 'POST', signal,
+    method: 'POST', signal: publicDemo ? AbortSignal.timeout(20_000) : signal,
     body: JSON.stringify({ name: file.name, size: file.size, kind, title: data.get('title'),
       meeting_date: data.get('meeting_date') || null, selected_type: data.get('selected_type'),
       context_comment: data.get('context_comment') }),
   })
-  const { upload } = await import('@vercel/blob/client')
-  await upload(pathname, file, {
-    access: 'private', handleUploadUrl: '/api/cloud/blob/upload', clientPayload: JSON.stringify({ id }),
-    contentType: media_type, multipart: file.size > 5_000_000, abortSignal: signal,
-    onUploadProgress: ({ percentage }) => onState?.({ phase: 'uploading', percent: Math.floor(percentage) }),
-  })
-  onState?.({ phase: 'processing' })
+  const deadline = publicDemo ? AbortSignal.timeout(5 * 60_000) : undefined
+  const transfer = signal && deadline ? AbortSignal.any([signal, deadline]) : deadline ?? signal
+  try {
+    const { upload } = await import('@vercel/blob/client')
+    transfer?.throwIfAborted()
+    await upload(pathname, file, {
+      access: 'private', handleUploadUrl: '/api/cloud/blob/upload', clientPayload: JSON.stringify({ id }),
+      contentType: media_type, multipart: file.size > 5_000_000, abortSignal: transfer,
+      onUploadProgress: ({ percentage }) => onState?.({ phase: 'uploading', percent: Math.floor(percentage) }),
+    })
+  } catch (error) {
+    if (!publicDemo) throw error
+    let cancelled: CloudJob
+    try {
+      cancelled = await cancelCloudUpload(id)
+    } catch (cancellation) {
+      if (cancellation instanceof ApiError && cancellation.status === 409) {
+        if (signal?.aborted) throw cancellation
+        return waitForCloudJob(id, signal, onState)
+      }
+      throw new ApiError('Передача прервалась. Проверьте статус в «Моих встречах» и отмените незавершённую загрузку.', 503)
+    }
+    const message = signal?.aborted ? cancelled.error : deadline?.aborted
+      ? 'Время передачи файла истекло. Попробуйте загрузить его снова.'
+      : 'Передача файла прервалась. Попробуйте загрузить его снова.'
+    throw new ApiError(message || 'Загрузка завершилась с ошибкой.', cancelled.error_status ?? 503)
+  }
+  onState?.({ phase: 'enqueuing' })
   return waitForCloudJob(id, signal, onState)
 }
 
@@ -132,6 +160,7 @@ export const api = {
   logout: () => request<void>('/api/auth/logout', { method: 'POST' }),
   meetings: (params: URLSearchParams, signal?: AbortSignal) => request<MeetingSummary[]>(`/api/meetings?${params}`, { signal }),
   cloudJobs: (signal?: AbortSignal) => cloudPreview ? request<CloudJob[]>('/api/cloud/jobs', { signal }) : Promise.resolve([]),
+  cancelCloudUpload,
   meeting: (id: number | string) => request<MeetingDetail>(`/api/meetings/${id}`),
   createText: (payload: object) => request<MeetingDetail>('/api/meetings', { method: 'POST', body: JSON.stringify(payload) }),
   uploadDocument: (data: FormData) => cloudPreview ? cloudUpload('document', data) : request<MeetingDetail>('/api/meetings/upload', { method: 'POST', body: data }),

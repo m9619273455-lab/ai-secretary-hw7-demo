@@ -154,6 +154,7 @@ const CLOUD_VIDEO_STAGE_LABELS: Partial<Record<string, string>> = {
 }
 
 function cloudJobLabel(job: CloudJob) {
+  if (job.state === 'awaiting_upload') return 'Ожидаем загрузку файла'
   if (job.state === 'failed') return 'Ошибка'
   if (job.state === 'running') return job.origin === 'yandex_disk' ? 'Получение файла' : 'Подготовка файла'
   return job.accepted ? 'В очереди' : 'Передача в очередь'
@@ -168,10 +169,20 @@ function MeetingsPage() {
   const [filtersOpen, setFiltersOpen] = useState(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [cancelError, setCancelError] = useState('')
+  const [cancelling, setCancelling] = useState<string | null>(null)
   const [refreshVersion, setRefreshVersion] = useState(0)
   const hasFilters = Boolean(query || type || statusFilter)
   const visibleJobs = hasFilters ? [] : jobs
   const refresh = () => setRefreshVersion(version => version + 1)
+
+  async function cancelUpload(job: CloudJob) {
+    setCancelling(job.id)
+    setCancelError('')
+    try { await api.cancelCloudUpload(job.id) }
+    catch (error) { setCancelError(messageOf(error)) }
+    finally { setCancelling(null); refresh() }
+  }
 
   useEffect(() => {
     const controller = new AbortController()
@@ -190,7 +201,7 @@ function MeetingsPage() {
         if (signal.aborted) return
         setItems(meetings)
         setJobs(pending)
-        follow = cloudPreview && (pending.some(job => job.state === 'queued' || job.state === 'running') ||
+        follow = cloudPreview && (pending.some(job => job.state === 'awaiting_upload' || job.state === 'queued' || job.state === 'running') ||
           meetings.some(item => item.source_type === 'video' && CLOUD_VIDEO_STAGE_LABELS[item.status]))
       } catch (err) {
         if (!signal.aborted && !background) setError(messageOf(err))
@@ -220,15 +231,18 @@ function MeetingsPage() {
           </div>
         </div>
         {!loading && !error && visibleJobs.length > 0 && <div className="meeting-list" aria-label="Облачные задания">
+          {cancelError && <InlineAlert kind="error">{cancelError}</InlineAlert>}
           {visibleJobs.map(job => <div className="meeting-row" key={job.id}>
             <div className="meeting-icon">⇧</div>
             <div className="meeting-main">
               <strong>{job.title || job.filename || 'Импорт видео'}</strong>
               <span>{job.origin === 'yandex_disk' ? 'Яндекс Диск' : 'Файл с компьютера'}</span>
               {job.error && <span>{job.error}</span>}
+              {job.state === 'awaiting_upload' && <span>Срок загрузки до {addedDateFormat.format(new Date(job.expires_at))}</span>}
             </div>
             <span>{cloudJobLabel(job)}</span>
             <div className="meeting-added"><span>Добавлено</span><time dateTime={job.created_at}>{addedDateFormat.format(new Date(job.created_at))}</time></div>
+            {publicDemo && job.state === 'awaiting_upload' && <button type="button" className="button secondary compact" disabled={cancelling !== null} onClick={() => void cancelUpload(job)}>Отменить загрузку</button>}
           </div>)}
           <button className="button secondary compact" onClick={refresh}>Обновить статус</button>
         </div>}
@@ -327,6 +341,7 @@ function NewMeetingPage() {
     const controller = tab === 'video' ? new AbortController() : null
     videoUpload.current = controller
     setBusy(true)
+    if (controller && !importFromYandex) setVideoState({ phase: 'uploading', percent: null })
     try {
       let meeting: MeetingDetail
       if (tab === 'text') meeting = await api.createText({
@@ -349,14 +364,14 @@ function NewMeetingPage() {
       }
       if (!controller?.signal.aborted) navigate(`/meetings/${meeting.id}/review`)
     } catch (err) {
-      if (!controller?.signal.aborted) {
+      if (!controller?.signal.aborted || publicDemo && err instanceof ApiError) {
         const fallback = importFromYandex && err instanceof ApiError && [403, 404, 422, 502, 503, 504].includes(err.status)
         const message = messageOf(err)
         setError(fallback ? `${message.replace(/[.!?]?$/, '.')} Если файл можно скачать вручную, выберите «С компьютера» и загрузите его.` : message)
       }
     } finally {
       videoUpload.current = null
-      if (!controller?.signal.aborted) { setVideoState(null); setBusy(false) }
+      setVideoState(null); setBusy(false)
     }
   }
 
@@ -392,15 +407,18 @@ function NewMeetingPage() {
         </>}
       </section>
       {videoState?.phase === 'uploading' && <div className="video-progress">
-        <span role="status">Загружаем видео…</span>
+        <span role="status" id="video-transfer-status">Загружаем видео. Повторная отправка доступна после завершения или отмены.</span>
         <progress aria-label="Загрузка видео" max={100} value={videoState.percent ?? undefined} />
+        {videoState.percent !== null && <span>{videoState.percent}%</span>}
+        {publicDemo && <button type="button" className="button secondary compact" onClick={() => videoUpload.current?.abort()}>Отменить загрузку</button>}
       </div>}
+      {videoState?.phase === 'enqueuing' && <InlineAlert kind="info">Файл передаётся в очередь обработки…</InlineAlert>}
       {videoState?.phase === 'processing' && <InlineAlert kind="info">Проверяем видео и извлекаем аудио…</InlineAlert>}
       {videoState?.phase === 'submitting' && <InlineAlert kind="info">Передаём ссылку в очередь…</InlineAlert>}
       {videoState?.phase === 'importing' && <InlineAlert kind="info">Скачиваем и проверяем видео с Яндекс Диска…</InlineAlert>}
       {videoState?.phase === 'queued' && <InlineAlert kind="info">Задание принято. Можно закрыть вкладку и проверить результат в «Моих встречах».</InlineAlert>}
       {error && <InlineAlert kind="error">{error}</InlineAlert>}
-      <div className="form-actions"><Link className="button ghost" to="/meetings">Отмена</Link><button className="button primary" disabled={busy}>{busy ? 'Обрабатываем…' : importFromYandex ? 'Импортировать видео' : tab === 'video' ? 'Обработать видео' : 'Продолжить'} →</button></div>
+      <div className="form-actions"><Link className="button ghost" to="/meetings">Отмена</Link><button className="button primary" disabled={busy} aria-describedby={videoState?.phase === 'uploading' ? 'video-transfer-status' : undefined}>{videoState?.phase === 'uploading' ? 'Загружаем…' : busy ? 'Обрабатываем…' : importFromYandex ? 'Импортировать видео' : tab === 'video' ? 'Обработать видео' : 'Продолжить'} →</button></div>
     </form>
   </Page>
 }
