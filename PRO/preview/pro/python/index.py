@@ -8,7 +8,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from vercel.blob.errors import BlobError
 
 from app.main import create_app
-from preview_profile import DEMO, LIVE
+from preview_profile import DEMO, DEMO_CHECK, LIVE
 from runtime import OfflinePreview, cloud, enabled, settings
 
 
@@ -18,11 +18,16 @@ logger = logging.getLogger("hw7.pro.preview")
 def build_app():
     if not enabled():
         return FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
-    key = os.getenv("HW7_DEMO_OPENAI_API_KEY", "").strip() if DEMO else None
-    # Missing dedicated key leaves all paid routes closed and history usable.
-    application = create_app(settings(), None if LIVE or DEMO else OfflinePreview(), cloud=cloud,
-                             initialize=False, demo_key=key if key and key.startswith("sk-") else None)
-    if DEMO:
+    if DEMO_CHECK:
+        from demo_check import FixtureClient
+
+        application = create_app(settings(), cloud=cloud, initialize=False, demo_client=FixtureClient())
+    else:
+        key = os.getenv("HW7_DEMO_OPENAI_API_KEY", "").strip() if DEMO else None
+        # Missing dedicated key leaves all paid routes closed and history usable.
+        application = create_app(settings(), None if LIVE or DEMO else OfflinePreview(), cloud=cloud,
+                                 initialize=False, demo_key=key if key and key.startswith("sk-") else None)
+    if DEMO and not DEMO_CHECK:
         from demo_maintenance import mount_maintenance
         mount_maintenance(application, cloud)
     if LIVE:

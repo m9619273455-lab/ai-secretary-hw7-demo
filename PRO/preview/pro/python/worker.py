@@ -5,7 +5,7 @@ from uuid import UUID
 from vercel.queue import Message, RetryAfter, subscribe
 
 from index import app
-from preview_profile import DEMO, PREFIX, TOPIC
+from preview_profile import DEMO, DEMO_CHECK, PREFIX, TOPIC
 from runtime import cloud, enabled
 
 
@@ -23,7 +23,7 @@ async def receive(message: Message[dict[str, str]]) -> None:
         return
     try:
         if DEMO:
-            handled = await asyncio.to_thread(cloud.consume, app, job_id,
+            handled = await asyncio.to_thread(consume_demo, job_id,
                                               last_attempt=message.metadata.delivery_count >= MAX_ATTEMPTS)
         else:
             handled = await consume_preview(job_id, message.metadata.delivery_count >= MAX_ATTEMPTS)
@@ -32,6 +32,15 @@ async def receive(message: Message[dict[str, str]]) -> None:
         raise RetryAfter(15) from None
     if not handled:
         raise RetryAfter(15)
+
+
+def consume_demo(job_id, last_attempt):
+    if DEMO_CHECK:
+        from demo_check import measure_scratch
+
+        with measure_scratch(job_id):
+            return cloud.consume(app, job_id, last_attempt=last_attempt)
+    return cloud.consume(app, job_id, last_attempt=last_attempt)
 
 
 async def consume_preview(job_id, last_attempt):

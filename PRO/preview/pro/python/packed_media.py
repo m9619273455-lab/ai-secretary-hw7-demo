@@ -7,36 +7,33 @@ import hashlib
 import os
 import shutil
 import stat
+import subprocess
 import sys
 from pathlib import Path
-from tempfile import NamedTemporaryFile, gettempdir, mkstemp
-from urllib.request import urlopen
+from tempfile import gettempdir, mkstemp
 
-from prepare_ffmpeg import ARCHIVE_BYTES, ARCHIVE_SHA256, ASSET, EXECUTABLES, URL, install
+from prepare_ffmpeg import ARCHIVE_BYTES, ARCHIVE_SHA256, ASSET, EXECUTABLES, install
 
 
-def fetch_pinned_archive(vendor: Path) -> None:
-    """Keep only the verified compressed release in the deployment bundle."""
-    vendor.mkdir(parents=True, exist_ok=True)
-    target = vendor / ASSET
-    with NamedTemporaryFile(prefix=".media-", dir=vendor, delete=False) as output:
-        temporary = Path(output.name)
-    try:
-        digest = hashlib.sha256()
-        size = 0
-        with urlopen(URL, timeout=60) as response, temporary.open("wb") as output:
-            while chunk := response.read(1024 * 1024):
-                size += len(chunk)
-                if size > ARCHIVE_BYTES:
-                    raise RuntimeError("Unexpected FFmpeg archive size")
-                digest.update(chunk)
-                output.write(chunk)
-        if size != ARCHIVE_BYTES or digest.hexdigest() != ARCHIVE_SHA256:
+def verify_pinned_archive(archive: Path) -> None:
+    with archive.open("rb") as source:
+        if os.fstat(source.fileno()).st_size != ARCHIVE_BYTES:
+            raise RuntimeError("Unexpected FFmpeg archive size")
+        if hashlib.file_digest(source, "sha256").hexdigest() != ARCHIVE_SHA256:
             raise RuntimeError("FFmpeg archive integrity check failed")
-        temporary.replace(target)
-    finally:
-        temporary.unlink(missing_ok=True)
-    print(f"Pinned FFmpeg archive: {size} bytes")
+
+
+def verify_release(directory: Path) -> None:
+    license_file = directory / "license-LICENSE.txt"
+    if not license_file.is_file() or license_file.stat().st_size == 0:
+        raise RuntimeError("Pinned release is missing its license")
+    build = "n8.1.4-18-g22b33bc196-20261213"
+    for name in sorted(EXECUTABLES):
+        output = subprocess.run([str(directory / name), "-version"], check=True,
+                                capture_output=True, text=True, timeout=3).stdout
+        if not output.startswith(f"{name} version {build} "):
+            raise RuntimeError(f"Unexpected {name} release version")
+        print(f"{name} version {build}")
 
 
 def check_private_directory(path: Path) -> None:
@@ -111,6 +108,7 @@ def materialize_pinned_tools(vendor: Path) -> Path:
                 shutil.rmtree(staging)
             staging.mkdir(mode=0o700)
             install(staging, vendor / ASSET)
+            verify_release(staging)
             staging.rename(ready)
         check_private_directory(ready)
         for name in EXECUTABLES:

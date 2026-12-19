@@ -4,8 +4,8 @@ import zipfile
 from pathlib import Path
 from urllib.request import urlopen
 
-from packed_media import fetch_pinned_archive
-from prepare_ffmpeg import prepare
+from packed_media import verify_pinned_archive
+from prepare_ffmpeg import ASSET, prepare
 from preview_profile import DEMO
 
 
@@ -23,11 +23,25 @@ def install_fonts(target: Path, data: bytes) -> None:
             (target / Path(name).name).write_bytes(package.read(f"dejavu-fonts-ttf-2.37/{name}"))
 
 
-if __name__ == "__main__":
-    vendor = Path(__file__).resolve().parent / "vendor"
-    if DEMO:
-        fetch_pinned_archive(vendor)
-    else:
-        prepare()
+def prepare_demo(vendor: Path) -> None:
+    inputs = vendor.parent / "build-inputs"
+    archive = inputs / "ffmpeg.tar.xz"
+    verify_pinned_archive(archive)
+    font_archive = inputs / "dejavu-fonts-ttf-2.37.zip"
+    with font_archive.open("rb") as source:
+        install_fonts(vendor / "fonts", source.read(FONT_SIZE + 1))
+    installed = archive.replace(vendor / ASSET)
+    font_archive.unlink()
+    inputs.rmdir()
+    print(f"Verified local FFmpeg archive ({installed.stat().st_size} bytes) and DejaVu 2.37")
+
+
+def prepare_preview(vendor: Path) -> None:
+    prepare()
     with urlopen(FONT_URL, timeout=45) as response:
         install_fonts(vendor / "fonts", response.read(FONT_SIZE + 1))
+
+
+if __name__ == "__main__":
+    vendor = Path(__file__).resolve().parent / "vendor"
+    (prepare_demo if DEMO else prepare_preview)(vendor)

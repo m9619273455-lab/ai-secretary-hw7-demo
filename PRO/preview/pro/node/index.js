@@ -3,7 +3,7 @@ import { neon } from '@neondatabase/serverless'
 import { handleUpload } from '@vercel/blob/client'
 import { QueueClient } from '@vercel/queue'
 import express from 'express'
-import { databaseName, demo, prefix, topic } from './preview-profile.js'
+import { databaseName, demo, demoCheck, prefix, topic } from './preview-profile.js'
 const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 
 function database() {
@@ -29,7 +29,7 @@ function parseId(payload) {
 }
 
 export function createBlobApp({ sqlFactory = database, handle = handleUpload, env = process.env,
-                               publicDemo = demo,
+                               publicDemo = demo, checkPreview = demoCheck,
                                send = (id) => new QueueClient({ region: 'iad1' }).send(topic, { id }, {
                                  idempotencyKey: prefix + '-' + id, retentionSeconds: 3600,
                                }) } = {}) {
@@ -37,8 +37,9 @@ export function createBlobApp({ sqlFactory = database, handle = handleUpload, en
   app.disable('x-powered-by')
   app.use((_request, response, next) => {
     response.set('Cache-Control', 'no-store')
-    const active = publicDemo
-      ? env.VERCEL_ENV === 'production' && env.HW7_PUBLIC_DEMO_ENABLED === '1'
+    const active = checkPreview
+      ? env.VERCEL_ENV === 'preview' && env.HW7_DEMO_CHECK_ENABLED === '1'
+      : publicDemo ? env.VERCEL_ENV === 'production' && env.HW7_PUBLIC_DEMO_ENABLED === '1'
       : env.VERCEL_ENV === 'preview' && env.HW7_PRO_PREVIEW_ENABLED === '1'
     if (!active) {
       response.sendStatus(404)
@@ -60,9 +61,9 @@ export function createBlobApp({ sqlFactory = database, handle = handleUpload, en
         body: request.body,
         onBeforeGenerateToken: async (pathname, payload) => {
           const id = parseId(payload)
+          const deployment = (publicDemo && !checkPreview ? env.VERCEL_PROJECT_PRODUCTION_URL : env.VERCEL_URL) ?? ''
           if (publicDemo) {
-            const host = env.VERCEL_PROJECT_PRODUCTION_URL ?? ''
-            if (!host || request.headers.origin !== 'https://' + host) throw new Error('upload_not_allowed')
+            if (!deployment || request.headers.origin !== 'https://' + deployment) throw new Error('upload_not_allowed')
           }
           const tokenHash = sessionHash(request)
           const sql = sqlFactory()
@@ -88,7 +89,6 @@ export function createBlobApp({ sqlFactory = database, handle = handleUpload, en
               AND sessions.token_hash = ${tokenHash} AND sessions.is_active AND sessions.expires_at > now()
           `
           if (!job) throw new Error('upload_not_allowed')
-          const deployment = (publicDemo ? env.VERCEL_PROJECT_PRODUCTION_URL : env.VERCEL_URL) ?? ''
           if (!/^[a-z0-9-]+\.vercel\.app$/.test(deployment)) throw new Error('preview_url_unconfigured')
           return {
             allowedContentTypes: [job.media_type], maximumSizeInBytes: job.expected_size,

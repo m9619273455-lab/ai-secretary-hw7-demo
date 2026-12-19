@@ -109,3 +109,24 @@ test('a public upload token is bound to the production origin and issued only on
     assert.equal(token.callbackUrl, 'https://' + host + '/api/cloud/blob/upload')
   })
 })
+
+test('the offline upload accepts only the explicitly enabled preview and owns its callback', async () => {
+  const origin = 'https://' + env.VERCEL_URL
+  const config = {
+    publicDemo: true,
+    checkPreview: true,
+    env: { ...env, HW7_DEMO_CHECK_ENABLED: '1', VERCEL_PROJECT_PRODUCTION_URL: 'public-demo.vercel.app' },
+    sqlFactory: () => async () => [{ expected_size: 1024, media_type: 'video/webm' }],
+    handle: async ({ onBeforeGenerateToken }) => onBeforeGenerateToken(pathname, JSON.stringify({ id })),
+  }
+  await withServer(createBlobApp(config), async post => {
+    assert.equal((await post('blob.generate-client-token', session, 'https://public-demo.vercel.app')).status, 400)
+    const response = await post('blob.generate-client-token', session, origin)
+    assert.equal(response.status, 200)
+    const { callbackUrl } = await response.json()
+    assert.equal(callbackUrl, origin + '/api/cloud/blob/upload')
+  })
+  await withServer(createBlobApp({ ...config, env: { ...config.env, VERCEL_ENV: 'production' } }), async post => {
+    assert.equal((await post('blob.generate-client-token', session, origin)).status, 404)
+  })
+})

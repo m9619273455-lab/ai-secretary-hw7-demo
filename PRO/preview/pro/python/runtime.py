@@ -16,12 +16,14 @@ from app.ai import Detection, StructuredResult
 from app.cloud import CloudRuntime
 from app.config import get_settings
 from packed_media import tool_launchers
-from preview_profile import DATABASE, DEMO, LIVE, PREFIX, TOPIC
+from preview_profile import DATABASE, DEMO, DEMO_CHECK, LIVE, PREFIX, TOPIC
 
 VENDOR = Path(__file__).resolve().parent / "vendor"
 
 
 def enabled():
+    if DEMO_CHECK:
+        return os.getenv("VERCEL_ENV") == "preview" and os.getenv("HW7_DEMO_CHECK_ENABLED") == "1"
     if DEMO:
         return os.getenv("VERCEL_ENV") == "production" and os.getenv("HW7_PUBLIC_DEMO_ENABLED") == "1"
     return os.getenv("VERCEL_ENV") == "preview" and os.getenv("HW7_PRO_PREVIEW_ENABLED") == "1"
